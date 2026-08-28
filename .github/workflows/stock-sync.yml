@@ -73,6 +73,7 @@ jobs:
       - name: Write secrets to the paths the scripts read
         env:
           SAGA_COOKIES: ${{ secrets.SAGA_COOKIES }}
+          SAGA_USERNAME: ${{ secrets.SAGA_USERNAME }}
           DROPBOX_JSON: ${{ secrets.DROPBOX_JSON }}
         run: |
           set -euo pipefail
@@ -81,13 +82,20 @@ jobs:
           fi
           mkdir -p server local
           printf '%s' "$DROPBOX_JSON" > server/dropbox.json
-          # Cookies are optional once the state cache is warm and credentials
-          # exist, so an empty secret is a warning rather than a failure.
+          # Cookies are optional: the script also accepts cached session state
+          # or SAGA_USERNAME/SAGA_PASSWORD. Write the file only when there is
+          # something to write - an empty stub is worse than no file, because it
+          # looks like a real but broken input.
           if [ -n "${SAGA_COOKIES:-}" ]; then
             printf '%s' "$SAGA_COOKIES" > sagaCookies.json.txt
           else
-            echo "::warning::SAGA_COOKIES is empty - relying on cached state or login"
-            echo '[]' > sagaCookies.json.txt
+            echo "::notice::SAGA_COOKIES not set - using cached state or login"
+            rm -f sagaCookies.json.txt
+          fi
+          if [ -z "${SAGA_COOKIES:-}" ] && [ -z "${SAGA_USERNAME:-}" ] \
+             && [ ! -f local/saga_state.json ]; then
+            echo "::error::no cookies, no cached state and no SAGA_USERNAME - the export cannot authenticate"
+            exit 1
           fi
           python - <<'PY'
           import json, sys

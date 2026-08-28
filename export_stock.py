@@ -72,18 +72,34 @@ def die(msg, code=1):
     sys.exit(code)
 
 
+def have_credentials():
+    return bool(os.environ.get("SAGA_USERNAME", "").strip()
+                and os.environ.get("SAGA_PASSWORD", ""))
+
+
 def load_cookies(path):
+    """Cookies if there are any, otherwise an empty list - never fatal.
+
+    Cookies are one of three ways in, so "no cookies" is not an error on its own;
+    it only matters if the saved state and the credentials are also missing, and
+    that is decided in main(). Failing here used to abort the run before the
+    login path could be tried at all.
+    """
     if not path.exists():
-        die(f"no cookie file at {path}")
+        log(f"no cookie file at {path.name}")
+        return []
     if path.stat().st_size == 0:
-        die(f"{path.name} is empty - re-export it from a logged-in browser")
+        log(f"{path.name} is empty")
+        return []
     try:
         raw = json.loads(path.read_text(encoding="utf-8-sig"))
     except json.JSONDecodeError as exc:
-        die(f"{path.name} is not valid JSON: {exc}")
+        log(f"{path.name} is not valid JSON ({exc}) - ignoring it")
+        return []
     rows = raw if isinstance(raw, list) else raw.get("cookies", [])
     if not rows:
-        die(f"{path.name} contains no cookies")
+        log(f"{path.name} contains no cookies")
+        return []
 
     out = []
     for c in rows:
@@ -162,17 +178,38 @@ def pass_connect_page(page):
     return False
 
 
+def login_message(page):
+    """Whatever SAGA is complaining about, without guessing at its markup."""
+    try:
+        return page.evaluate(r"""() => {
+          const sel = '.validation-summary-errors,.field-validation-error,'
+                    + '.alert,.alert-danger,.text-danger,.error,.sg-error,[role=alert]';
+          for (const el of document.querySelectorAll(sel)) {
+            const t = (el.innerText || '').trim();
+            if (el.offsetParent !== null && t) return t.replace(/\s+/g, ' ').slice(0, 200);
+          }
+          return '';
+        }""")
+    except Exception:
+        return ""
+
+
 def do_login(page):
-    """Fill the login form from the environment. True if we got past it.
+    """Attempt the login form. Returns 'ok', or 'no-credentials'.
+
+    A rejected login ends the run here rather than returning, so the caller
+    cannot mistake "the password was wrong" for "no password was configured" -
+    which is exactly what the first version did, and it sent the reader looking
+    for a missing secret that was in fact present.
 
     The button is type=button, not a submit, so the form is driven by the page's
-    own JavaScript - click it and wait for the URL to move rather than for a
+    own JavaScript - click it and wait for the page to move rather than for a
     form navigation that never fires.
     """
     user = os.environ.get("SAGA_USERNAME", "").strip()
     secret = os.environ.get("SAGA_PASSWORD", "")
     if not user or not secret:
-        return False
+        return "no-credentials"
 
     log(f"logging in as {user}")
     page.fill("#wl_username", user)
@@ -196,13 +233,16 @@ def do_login(page):
             "         note in .github/workflows/stock-sync.yml about caching the\n"
             "         session state, and check the cache is actually restoring.")
 
-    err = page.locator(".validation-summary-errors, .field-validation-error, "
-                       ".alert-danger, .text-danger")
-    if err.count() and (err.first.inner_text() or "").strip():
+    if page.locator("#wl_password").count():          # still on the form
         shot(page, "login-rejected")
-        die(f"SAGA rejected the credentials: {err.first.inner_text().strip()[:200]}")
+        note = login_message(page)
+        die(f"SAGA did not accept the login for {user}."
+            + (f"\n         It said: {note}" if note else
+               "\n         It gave no message - check SAGA_USERNAME and "
+               "SAGA_PASSWORD are correct.")
+            + "\n         Screenshot above shows what the page looked like.")
 
-    return not page.locator("#wl_password").count()
+    return "ok"
 
 
 def verification_wanted(page):
@@ -251,12 +291,14 @@ def reach_stock_screen(page, attempts=3):
             continue
 
         if state == "login":
-            if do_login(page):
+            # do_login ends the run itself if the credentials are refused, so
+            # reaching the die() below means there were none to try.
+            if do_login(page) == "ok":
                 log("logged in")
                 page.wait_for_timeout(2000)
                 continue
             shot(page, "login")
-            die("SAGA is asking to log in and no credentials are available.\n"
+            die("SAGA wants a login and no credentials were provided.\n"
                 "         Set SAGA_USERNAME and SAGA_PASSWORD, or re-export\n"
                 "         sagaCookies.json.txt from a freshly logged-in browser.")
 
@@ -466,9 +508,26 @@ def main():
     use_state = (not args.fresh and state_path.exists()
                  and (not cookies_path.exists()
                       or state_path.stat().st_mtime >= cookies_path.stat().st_mtime))
-    cookies = None if use_state else load_cookies(cookies_path)
+    cookies = [] if use_state else load_cookies(cookies_path)
+
+    # Say up front which ways in are available. The first CI run failed on an
+    # empty cookie file while perfectly good credentials sat unused, and a line
+    # like this would have shown that at a glance.
+    ways = []
     if use_state:
-        log(f"using saved session state ({state_path.name})")
+        ways.append(f"saved state ({state_path.name})")
+    if cookies:
+        ways.append(f"{len(cookies)} cookies")
+    if have_credentials():
+        ways.append(f"login as {os.environ['SAGA_USERNAME'].strip()}")
+    log("authentication available: " + (", ".join(ways) if ways else "NONE"))
+
+    if not ways:
+        die("no way to authenticate.\n"
+            "         Provide any one of:\n"
+            "           - SAGA_USERNAME and SAGA_PASSWORD\n"
+            f"           - cookies in {cookies_path.name}\n"
+            f"           - a saved session at {state_path}")
 
     with sync_playwright() as pw:
         # Edge locally, bundled Chromium on a Linux CI runner where Edge does
