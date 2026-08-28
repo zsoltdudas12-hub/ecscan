@@ -3,23 +3,27 @@ name: stock-sync
 # Exports current stock from SAGA Web and publishes the customer-facing
 # workbook to Dropbox.
 #
-# The SAGA session cookies this depends on are SESSION cookies with no expiry
-# date - they last only as long as SAGA keeps the session alive. When it lapses,
-# export_stock.py exits non-zero with "SAGA is asking to log in", every run
-# fails, and SAGA_COOKIES has to be re-exported by hand. That is the expected
-# failure mode, not a bug in the workflow.
+# Authentication, in order of preference:
+#   1. local/saga_state.json restored from the cache below - cookies AND
+#      localStorage from the last good run
+#   2. the SAGA_COOKIES secret, for the first run or after a cache eviction
+#   3. SAGA_USERNAME / SAGA_PASSWORD, if it still lands on the login form
+#
+# The state cache is what stops every run looking like a brand-new device to
+# SAGA. If SAGA ever answers with an emailed verification code, the run fails
+# with a clear message rather than hanging - no unattended job can answer that.
 
 on:
   schedule:
-    # every 30 minutes. GitHub queues rather than guarantees this, and disables
-    # schedules on repos with no activity for 60 days.
-    - cron: "*/30 * * * *"
+    # hourly. Every 30 minutes would be ~2,880 runner-minutes/month against a
+    # 2,000-minute free allowance on a private repo; stock does not move fast
+    # enough to justify paying for the difference.
+    - cron: "0 * * * *"
   workflow_dispatch:
 
 permissions:
   contents: read
 
-# never let a slow run overlap the next tick
 concurrency:
   group: stock-sync
   cancel-in-progress: false
@@ -41,8 +45,6 @@ jobs:
       - name: Install Python packages
         run: pip install -r requirements-pipeline.txt
 
-      # the browser is ~150 MB; caching it keeps each run short, which matters
-      # when the schedule is this frequent
       - name: Cache Playwright browsers
         id: pw-cache
         uses: actions/cache@v4
@@ -58,40 +60,52 @@ jobs:
             python -m playwright install --with-deps chromium
           fi
 
+      # A cache entry is immutable, so each run saves under a fresh key and
+      # restores the newest match by prefix. GitHub evicts entries untouched for
+      # 7 days - at hourly, that never happens in practice.
+      - name: Restore SAGA session state
+        uses: actions/cache/restore@v4
+        with:
+          path: local/saga_state.json
+          key: saga-state-${{ github.run_id }}
+          restore-keys: saga-state-
+
       - name: Write secrets to the paths the scripts read
         env:
           SAGA_COOKIES: ${{ secrets.SAGA_COOKIES }}
           DROPBOX_JSON: ${{ secrets.DROPBOX_JSON }}
         run: |
           set -euo pipefail
-          if [ -z "${SAGA_COOKIES:-}" ]; then
-            echo "::error::secret SAGA_COOKIES is empty or not set"; exit 1
-          fi
           if [ -z "${DROPBOX_JSON:-}" ]; then
             echo "::error::secret DROPBOX_JSON is empty or not set"; exit 1
           fi
-          mkdir -p server
-          printf '%s' "$SAGA_COOKIES" > sagaCookies.json.txt
+          mkdir -p server local
           printf '%s' "$DROPBOX_JSON" > server/dropbox.json
-          # fail here, with a clear message, rather than deep inside a script
+          # Cookies are optional once the state cache is warm and credentials
+          # exist, so an empty secret is a warning rather than a failure.
+          if [ -n "${SAGA_COOKIES:-}" ]; then
+            printf '%s' "$SAGA_COOKIES" > sagaCookies.json.txt
+          else
+            echo "::warning::SAGA_COOKIES is empty - relying on cached state or login"
+            echo '[]' > sagaCookies.json.txt
+          fi
           python - <<'PY'
           import json, sys
-          for path, need in (("sagaCookies.json.txt", None),
-                             ("server/dropbox.json", ("app_key", "refresh_token"))):
-              try:
-                  data = json.load(open(path, encoding="utf-8-sig"))
-              except Exception as exc:
-                  sys.exit(f"::error::{path} is not valid JSON - check the secret: {exc}")
-              if need and not all(data.get(k) for k in need):
-                  sys.exit(f"::error::{path} is missing one of {need}")
-              if need is None and not data:
-                  sys.exit(f"::error::{path} contains no cookies")
-          print("secrets written and parsed OK")
+          try:
+              cfg = json.load(open("server/dropbox.json", encoding="utf-8-sig"))
+          except Exception as exc:
+              sys.exit(f"::error::server/dropbox.json is not valid JSON: {exc}")
+          missing = [k for k in ("app_key", "refresh_token") if not cfg.get(k)]
+          if missing:
+              sys.exit(f"::error::server/dropbox.json is missing {missing}")
+          print("dropbox credentials look well-formed")
           PY
 
       - name: Export stock from SAGA
         env:
-          PLAYWRIGHT_CHANNEL: chromium   # Edge does not exist on the runner
+          PLAYWRIGHT_CHANNEL: chromium      # Edge does not exist on the runner
+          SAGA_USERNAME: ${{ secrets.SAGA_USERNAME }}
+          SAGA_PASSWORD: ${{ secrets.SAGA_PASSWORD }}
         run: python export_stock.py --csv
 
       - name: Publish the customer workbook to Dropbox
@@ -100,7 +114,15 @@ jobs:
             --in-stock-only \
             --path "/stock-for-costumers/Stoc Electro-Component.xlsx"
 
-      # screenshots from export_stock.py's failure paths, to see what SAGA showed
+      # Saved only on success: caching a broken session would poison every
+      # later run, since the restore step prefers the newest entry.
+      - name: Save SAGA session state
+        if: success()
+        uses: actions/cache/save@v4
+        with:
+          path: local/saga_state.json
+          key: saga-state-${{ github.run_id }}
+
       - name: Upload diagnostics on failure
         if: failure()
         uses: actions/upload-artifact@v4

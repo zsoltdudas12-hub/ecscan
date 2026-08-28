@@ -3,6 +3,16 @@
     python export_stock.py                 # headless, writes stoc_export.xlsx
     python export_stock.py --headed        # watch it work
     python export_stock.py --out other.xlsx
+    python export_stock.py --fresh         # ignore saved state, use the cookies
+
+Authentication, in order of preference:
+
+  1. saved session state (local/saga_state.json) from the last good run
+  2. sagaCookies.json.txt exported from a logged-in browser
+  3. SAGA_USERNAME / SAGA_PASSWORD, if it still lands on the login form
+
+Whichever succeeds, the resulting cookies and localStorage are written back to
+the state file so the next run starts from a recognised session.
 
 Authenticates with cookies exported from a logged-in browser session
 (sagaCookies.json.txt). The path through the UI, confirmed by exploration:
@@ -35,6 +45,9 @@ CSV_OUT = HERE / "stoc_export.csv"
 CATALOG_HTML = HERE / "public" / "index.html"
 CATALOG_CSV = HERE / "icotek-master-list.csv"
 SHOTS = HERE / "local"
+# Cookies AND localStorage from the last good run. Reusing it is what stops a
+# scheduled run looking like a brand-new device to SAGA every time.
+STATE = HERE / "local" / "saga_state.json"
 
 STOCK_URL = "https://web3.sagasoft.ro/sagac/SituatiiStocuri"
 APP_HOST = "web3.sagasoft.ro"
@@ -149,6 +162,69 @@ def pass_connect_page(page):
     return False
 
 
+def do_login(page):
+    """Fill the login form from the environment. True if we got past it.
+
+    The button is type=button, not a submit, so the form is driven by the page's
+    own JavaScript - click it and wait for the URL to move rather than for a
+    form navigation that never fires.
+    """
+    user = os.environ.get("SAGA_USERNAME", "").strip()
+    secret = os.environ.get("SAGA_PASSWORD", "")
+    if not user or not secret:
+        return False
+
+    log(f"logging in as {user}")
+    page.fill("#wl_username", user)
+    page.fill("#wl_password", secret)
+    page.click("#login")
+
+    try:
+        page.wait_for_function(
+            "() => !document.querySelector('#wl_password') "
+            "|| location.pathname.toLowerCase() !== '/'",
+            timeout=45000)
+    except PWTimeout:
+        pass
+    page.wait_for_timeout(3000)
+
+    if verification_wanted(page):
+        shot(page, "email-code")
+        die("SAGA is asking for an emailed verification code, which no unattended "
+            "run can answer.\n"
+            "         This happens when it does not recognise the machine. See the\n"
+            "         note in .github/workflows/stock-sync.yml about caching the\n"
+            "         session state, and check the cache is actually restoring.")
+
+    err = page.locator(".validation-summary-errors, .field-validation-error, "
+                       ".alert-danger, .text-danger")
+    if err.count() and (err.first.inner_text() or "").strip():
+        shot(page, "login-rejected")
+        die(f"SAGA rejected the credentials: {err.first.inner_text().strip()[:200]}")
+
+    return not page.locator("#wl_password").count()
+
+
+def verification_wanted(page):
+    """Does the page want an emailed code? Look for a short numeric-ish input or
+    wording about a code, rather than assuming a particular element id."""
+    return page.evaluate("""() => {
+      const text = (document.body.innerText || '').toLowerCase();
+      const worded = ['cod de verificare', 'cod de securitate', 'verification code',
+                      'security code', 'v-am trimis', 'trimis pe email',
+                      'sent to your email', 'introduceti codul']
+                     .some(w => text.includes(w));
+      const field = [...document.querySelectorAll('input')].some(el => {
+        if (el.offsetParent === null) return false;
+        const s = ((el.id||'') + ' ' + (el.name||'') + ' ' +
+                   (el.placeholder||'')).toLowerCase();
+        return /(^|[^a-z])(cod|code|otp|token|pin)([^a-z]|$)/.test(s)
+               && !/barcode|cod_bare|codbare/.test(s);
+      });
+      return worded || field;
+    }""")
+
+
 def reach_stock_screen(page, attempts=3):
     for attempt in range(1, attempts + 1):
         log(f"opening the stock screen (attempt {attempt}/{attempts})")
@@ -175,9 +251,14 @@ def reach_stock_screen(page, attempts=3):
             continue
 
         if state == "login":
+            if do_login(page):
+                log("logged in")
+                page.wait_for_timeout(2000)
+                continue
             shot(page, "login")
-            die("SAGA is asking to log in, which cookies alone cannot satisfy. "
-                "Re-export sagaCookies.json.txt from a freshly logged-in browser.")
+            die("SAGA is asking to log in and no credentials are available.\n"
+                "         Set SAGA_USERNAME and SAGA_PASSWORD, or re-export\n"
+                "         sagaCookies.json.txt from a freshly logged-in browser.")
 
         shot(page, "unknown")
         die(f"unexpected page: {page.url}")
@@ -366,13 +447,28 @@ def main():
     ap.add_argument("--csv", action="store_true",
                     help="also write stoc_export.csv (cod;stoc) for the scanner app")
     ap.add_argument("--csv-out", default=str(CSV_OUT))
+    ap.add_argument("--state", default=str(STATE),
+                    help="where the reusable session state is kept")
+    ap.add_argument("--fresh", action="store_true",
+                    help="ignore any cached session state and start from the cookies")
     ap.add_argument("--headed", action="store_true", help="show the browser")
     ap.add_argument("--keep-open", action="store_true",
                     help="leave the browser open on failure, to inspect")
     args = ap.parse_args()
 
     out_path = pathlib.Path(args.out).resolve()
-    cookies = load_cookies(pathlib.Path(args.cookies).resolve())
+    state_path = pathlib.Path(args.state).resolve()
+    cookies_path = pathlib.Path(args.cookies).resolve()
+
+    # Whichever was refreshed most recently is the better bet: a hand-exported
+    # cookie file when the user has just fixed things, the saved state when a
+    # scheduled run has been keeping itself alive.
+    use_state = (not args.fresh and state_path.exists()
+                 and (not cookies_path.exists()
+                      or state_path.stat().st_mtime >= cookies_path.stat().st_mtime))
+    cookies = None if use_state else load_cookies(cookies_path)
+    if use_state:
+        log(f"using saved session state ({state_path.name})")
 
     with sync_playwright() as pw:
         # Edge locally, bundled Chromium on a Linux CI runner where Edge does
@@ -386,12 +482,25 @@ def main():
             log(f"channel {channel!r} unavailable ({type(exc).__name__}); "
                 "falling back to bundled Chromium")
             browser = pw.chromium.launch(headless=not args.headed)
-        ctx = browser.new_context(viewport={"width": 1440, "height": 950},
-                                  accept_downloads=True)
-        ctx.add_cookies(cookies)
+        ctx = browser.new_context(
+            viewport={"width": 1440, "height": 950}, accept_downloads=True,
+            **({"storage_state": str(state_path)} if use_state else {}))
+        if cookies:
+            ctx.add_cookies(cookies)
         page = ctx.new_page()
         try:
             reach_stock_screen(page)
+
+            # Save cookies AND localStorage now that we are authenticated, so the
+            # next run can skip the login and, more importantly, not look like a
+            # new device.
+            try:
+                state_path.parent.mkdir(parents=True, exist_ok=True)
+                ctx.storage_state(path=str(state_path))
+                log(f"session state saved to {state_path}")
+            except Exception as exc:
+                log(f"could not save session state: {type(exc).__name__}: {exc}")
+
             size = export(page, out_path)
             log(f"saved {out_path} ({size:,} bytes)")
 
