@@ -1,0 +1,23 @@
+# --- credentials: never commit ---
+server/dropbox.json
+server/users.json
+*.pem
+
+# --- local caches / generated ---
+server/dropbox-cache/
+__pycache__/
+*.pyc
+
+# --- customer documents: keep out of the repo ---
+Anexa_la_comanda_*.pdf
+local/
+
+# --- SAGA session cookies: never commit ---
+sagaCookies.json.txt
+saga-credentials.json
+saga_cookies.json
+stoc_export.xlsx
+stoc_export.csv
+
+# --- editor/agent local settings ---
+.claude/

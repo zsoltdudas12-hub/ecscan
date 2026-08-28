@@ -1,0 +1,117 @@
+name: stock-sync
+
+# Exports current stock from SAGA Web and publishes the customer-facing
+# workbook to Dropbox.
+#
+# The SAGA session cookies this depends on are SESSION cookies with no expiry
+# date - they last only as long as SAGA keeps the session alive. When it lapses,
+# export_stock.py exits non-zero with "SAGA is asking to log in", every run
+# fails, and SAGA_COOKIES has to be re-exported by hand. That is the expected
+# failure mode, not a bug in the workflow.
+
+on:
+  schedule:
+    # every 30 minutes. GitHub queues rather than guarantees this, and disables
+    # schedules on repos with no activity for 60 days.
+    - cron: "*/30 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# never let a slow run overlap the next tick
+concurrency:
+  group: stock-sync
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements-pipeline.txt
+
+      - name: Install Python packages
+        run: pip install -r requirements-pipeline.txt
+
+      # the browser is ~150 MB; caching it keeps each run short, which matters
+      # when the schedule is this frequent
+      - name: Cache Playwright browsers
+        id: pw-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ hashFiles('requirements-pipeline.txt') }}
+
+      - name: Install Chromium
+        run: |
+          if [ "${{ steps.pw-cache.outputs.cache-hit }}" = "true" ]; then
+            python -m playwright install-deps chromium
+          else
+            python -m playwright install --with-deps chromium
+          fi
+
+      - name: Write secrets to the paths the scripts read
+        env:
+          SAGA_COOKIES: ${{ secrets.SAGA_COOKIES }}
+          DROPBOX_JSON: ${{ secrets.DROPBOX_JSON }}
+        run: |
+          set -euo pipefail
+          if [ -z "${SAGA_COOKIES:-}" ]; then
+            echo "::error::secret SAGA_COOKIES is empty or not set"; exit 1
+          fi
+          if [ -z "${DROPBOX_JSON:-}" ]; then
+            echo "::error::secret DROPBOX_JSON is empty or not set"; exit 1
+          fi
+          mkdir -p server
+          printf '%s' "$SAGA_COOKIES" > sagaCookies.json.txt
+          printf '%s' "$DROPBOX_JSON" > server/dropbox.json
+          # fail here, with a clear message, rather than deep inside a script
+          python - <<'PY'
+          import json, sys
+          for path, need in (("sagaCookies.json.txt", None),
+                             ("server/dropbox.json", ("app_key", "refresh_token"))):
+              try:
+                  data = json.load(open(path, encoding="utf-8-sig"))
+              except Exception as exc:
+                  sys.exit(f"::error::{path} is not valid JSON - check the secret: {exc}")
+              if need and not all(data.get(k) for k in need):
+                  sys.exit(f"::error::{path} is missing one of {need}")
+              if need is None and not data:
+                  sys.exit(f"::error::{path} contains no cookies")
+          print("secrets written and parsed OK")
+          PY
+
+      - name: Export stock from SAGA
+        env:
+          PLAYWRIGHT_CHANNEL: chromium   # Edge does not exist on the runner
+        run: python export_stock.py --csv
+
+      - name: Publish the customer workbook to Dropbox
+        run: |
+          python push_customer_stock.py \
+            --in-stock-only \
+            --path "/stock-for-costumers/Stoc Electro-Component.xlsx"
+
+      # screenshots from export_stock.py's failure paths, to see what SAGA showed
+      - name: Upload diagnostics on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: stock-sync-diagnostics
+          path: |
+            local/*.png
+            stoc_export.csv
+          retention-days: 7
+          if-no-files-found: ignore
+
+      - name: Remove secret files
+        if: always()
+        run: rm -f sagaCookies.json.txt server/dropbox.json

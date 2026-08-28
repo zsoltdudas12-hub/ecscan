@@ -1,0 +1,8 @@
+# Dependencies for the stock pipeline (export_stock.py, push_*.py).
+# Deliberately separate from requirements.txt, which stays empty so the
+# web app deploy does not drag a browser engine along with it.
+#
+# Not needed, despite appearances: pandas (never imported) and the Dropbox
+# SDK (the scripts call the REST API with urllib from the standard library).
+playwright==1.62.0
+openpyxl==3.1.5

@@ -1,0 +1,2 @@
+# EC Scanner runs on the Python standard library alone.
+# This file exists so the platform detects a Python app.
