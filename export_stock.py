@@ -178,6 +178,21 @@ def pass_connect_page(page):
     return False
 
 
+def cloudflare_challenge_page(page):
+    """True when SAGA has paused on Cloudflare's anti-bot interstitial."""
+    try:
+        return bool(page.evaluate("""() => {
+          const title = (document.title || '').toLowerCase();
+          const text = (document.body?.innerText || '').toLowerCase();
+          return text.includes('cloudflare')
+              || title.includes('just a moment')
+              || text.includes('checking your browser')
+              || text.includes('verify you are human');
+        }"""))
+    except Exception:
+        return False
+
+
 def login_message(page):
     """Whatever SAGA is complaining about, without guessing at its markup."""
     try:
@@ -284,6 +299,10 @@ def reach_stock_screen(page, attempts=3):
 
         if state == "connect":
             if not pass_connect_page(page):
+                if cloudflare_challenge_page(page):
+                    log("connect page looks like a Cloudflare challenge; waiting")
+                    page.wait_for_timeout(12000)
+                    continue
                 shot(page, "connect-stuck")
                 die("on the connect page but found nothing to click - see the "
                     "screenshot and the control list above")
